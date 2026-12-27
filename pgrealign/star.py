@@ -52,9 +52,11 @@ Every row spells its input exactly, and every row has the same length; `star_msa
 **Alphabet.** The aligner sees A, C, G, T and N only. Any other character is aligned as N and restored
 in the returned rows.
 """
+import bisect
 import collections
 import ctypes
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -809,20 +811,51 @@ def star_merge(centre, pairs, align):
     return out, slot_alignments
 
 
+_NON_GAP_TBL = bytes(0 if i == ord('-') else 255 for i in range(256))
+_NON_GAP_RUNS_RE = re.compile(rb'\xff+')
+_NON_GAP_STR_RE = re.compile(r'[^-]+')
+_DROP_GAP_CHUNK = 65536
+
+
 def drop_gap_columns(rows):
     """The alignment without its all-gap columns."""
-    names = list(rows)
-    if not names:
+    if not rows:
         return rows
+    names = list(rows)
     L = len(rows[names[0]])
-    keep = [c for c in range(L) if any(rows[n][c] != '-' for n in names)]
-    return {n: ''.join(rows[n][c] for c in keep) for n in names}
+    if L == 0:
+        return dict(rows)
+    all_kept = True
+    chunk_masks = []
+    for off in range(0, L, _DROP_GAP_CHUNK):
+        end = min(L, off + _DROP_GAP_CHUNK)
+        clen = end - off
+        full = (1 << (8 * clen)) - 1
+        mask = 0
+        for n in names:
+            mask |= int.from_bytes(rows[n][off:end].encode('ascii').translate(_NON_GAP_TBL), 'big')
+            if mask == full:
+                break
+        if mask != full:
+            all_kept = False
+        chunk_masks.append((off, clen, mask))
+    if all_kept:
+        return dict(rows)
+    runs = []
+    for off, clen, mask in chunk_masks:
+        if mask == 0:
+            continue
+        for m in _NON_GAP_RUNS_RE.finditer(mask.to_bytes(clen, 'big')):
+            a, b = off + m.start(), off + m.end()
+            if runs and runs[-1][1] == a:
+                runs[-1] = (runs[-1][0], b)
+            else:
+                runs.append((a, b))
+    return {n: ''.join(r[a:b] for a, b in runs) for n, r in rows.items()}
 
 
-def place_fragment(frag, side, alleles, rows):
-    """A row for a fragment, cut from the row of the first allele that contains it, or None.
-    A left fragment must be a prefix of the allele, a right fragment a suffix of it, and an internal
-    fragment anywhere in it, at its leftmost occurrence. `alleles` is [(id, sequence)]."""
+def _find_fragment(frag, side, alleles):
+    """Return `(aid, pos)` for the first allele containing `frag` on `side`, or None."""
     for aid, seq in alleles:
         if side == 'left':
             pos = 0 if seq.startswith(frag) else -1
@@ -830,17 +863,49 @@ def place_fragment(frag, side, alleles, rows):
             pos = len(seq) - len(frag) if seq.endswith(frag) else -1
         else:
             pos = seq.find(frag)
-        if pos < 0:
-            continue
-        row, out, k = rows[aid], [], 0
-        for ch in row:
-            if ch == '-':
-                out.append('-')
-            else:
-                out.append(ch if pos <= k < pos + len(frag) else '-')
-                k += 1
-        return ''.join(out)
+        if pos >= 0:
+            return aid, pos
     return None
+
+
+def _row_runs(row):
+    """Return `(starts, ends, cum_bases)` for all contiguous non-gap spans in `row`."""
+    starts, ends, cum = [], [], []
+    total = 0
+    for m in _NON_GAP_STR_RE.finditer(row):
+        a, b = m.start(), m.end()
+        starts.append(a)
+        ends.append(b)
+        total += b - a
+        cum.append(total)
+    return starts, ends, cum
+
+
+def _slice_fragment_from_runs(row, runs, pos, flen):
+    """Slice `row` keeping only non-gap bases `[pos, pos + flen)` using cached `_row_runs(row)`."""
+    if flen == 0:
+        return '-' * len(row)
+    starts, _, cum = runs
+    i0 = bisect.bisect_right(cum, pos)
+    before0 = cum[i0 - 1] if i0 > 0 else 0
+    col_start = starts[i0] + (pos - before0)
+    last = pos + flen - 1
+    i1 = bisect.bisect_right(cum, last)
+    before1 = cum[i1 - 1] if i1 > 0 else 0
+    col_end = starts[i1] + (last - before1) + 1
+    return '-' * col_start + row[col_start:col_end] + '-' * (len(row) - col_end)
+
+
+def place_fragment(frag, side, alleles, rows):
+    """A row for a fragment, cut from the row of the first allele that contains it, or None.
+    A left fragment must be a prefix of the allele, a right fragment a suffix of it, and an internal
+    fragment anywhere in it, at its leftmost occurrence. `alleles` is [(id, sequence)]."""
+    hit = _find_fragment(frag, side, alleles)
+    if hit is None:
+        return None
+    aid, pos = hit
+    row = rows[aid]
+    return _slice_fragment_from_runs(row, _row_runs(row), pos, len(frag))
 
 
 def respell(row, seq):
@@ -911,8 +976,9 @@ def star_msa(alleles, fragments=(), align=None, centre=None, k=K, max_cells=None
     found = [(m, orig[m]) for m in names]
     exact, unplaced = [], []
     for fid, _, side in fragments:
-        if place_fragment(orig[fid], side, found, orig) is not None:
-            exact.append((fid, side))
+        hit = _find_fragment(orig[fid], side, found)
+        if hit is not None:
+            exact.append((fid, hit[0], hit[1], len(orig[fid])))
         else:
             unplaced.append(fid)
     big = set() if max_cells is None else {m for m in names + unplaced if seq[m] != cseq and seq[m] and cseq
@@ -945,8 +1011,14 @@ def star_msa(alleles, fragments=(), align=None, centre=None, k=K, max_cells=None
             else:
                 pairs[m] = align_pair(cseq, seq[m], align)      # the centre's own sequence, or an empty one
         rows, slot_alignments = star_merge(cseq, pairs, align)
-    for fid, side in exact:
-        rows[fid] = place_fragment(orig[fid], side, found, rows)
+    run_cache = {}
+    for fid, aid, pos, flen in exact:
+        arow = rows[aid]
+        runs = run_cache.get(aid)
+        if runs is None:
+            runs = _row_runs(arow)
+            run_cache[aid] = runs
+        rows[fid] = _slice_fragment_from_runs(arow, runs, pos, flen)
     rows = drop_gap_columns(rows)
     rows = {m: respell(r, orig[m]) if seq[m] is not orig[m] else r for m, r in rows.items()}
     widths = {len(r) for r in rows.values()}

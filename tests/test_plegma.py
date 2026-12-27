@@ -46,9 +46,96 @@ class TestPlegmaUnit(unittest.TestCase):
             realign.peak_bytes(p, aligner='unknown')
 
     def test_plegma_bytes_capped_by_max_cells(self):
-        self.assertEqual(memory.plegma_bytes(100, 200, max_cells=None), 16 * 20_000)
-        self.assertEqual(memory.plegma_bytes(100, 200, max_cells=5_000), 16 * 5_000)
-        self.assertEqual(memory.plegma_bytes(10, 20, max_cells=5_000), 16 * 200)
+        c = memory.PLEGMA_CELL_BYTES
+        self.assertEqual(memory.plegma_bytes(100, 200, max_cells=None), c * 20_000)
+        self.assertEqual(memory.plegma_bytes(100, 200, max_cells=5_000), c * 5_000)
+        self.assertEqual(memory.plegma_bytes(10, 20, max_cells=5_000), c * 200)
+        self.assertLess(memory.plegma_bytes(10_000, 10_000, 100_000_000),
+                        memory.pair_bytes(10_000, 10_000, 100_000_000))
+
+    def test_drop_gap_columns_fast_matches_naive(self):
+        def naive(rows):
+            names = list(rows)
+            if not names:
+                return rows
+            L = len(rows[names[0]])
+            keep = [i for i in range(L) if any(rows[n][i] != '-' for n in names)]
+            return {n: ''.join(rows[n][i] for i in keep) for n in names}
+
+        self.assertEqual(star.drop_gap_columns({}), {})
+        self.assertEqual(star.drop_gap_columns({'a': '', 'b': ''}), {'a': '', 'b': ''})
+        for rows in (
+            {'a': 'ACGT', 'b': 'AC-T'},
+            {'a': '-A--C-G-', 'b': '-A--T---'},
+            {'a': '----', 'b': '----'},
+            {'a': 'A' * 65535 + '-' + 'C' * 100, 'b': '-' * 65536 + 'T' * 100},
+            {'a': 'A' * 65535 + '-' + 'C' * 70000, 'b': 'G' * 65535 + '-' + 'T' * 70000},
+        ):
+            self.assertEqual(star.drop_gap_columns(rows), naive(rows))
+
+    def test_place_fragment_fast_matches_naive(self):
+        def naive(frag, side, alleles, rows):
+            for aid, seq in alleles:
+                if side == 'left':
+                    pos = 0 if seq.startswith(frag) else -1
+                elif side == 'right':
+                    pos = len(seq) - len(frag) if seq.endswith(frag) else -1
+                else:
+                    pos = seq.find(frag)
+                if pos < 0:
+                    continue
+                out, k = [], 0
+                for ch in rows[aid]:
+                    if ch == '-':
+                        out.append('-')
+                    else:
+                        out.append(ch if pos <= k < pos + len(frag) else '-')
+                        k += 1
+                return ''.join(out)
+            return None
+
+        alleles = [('a1', 'ACGTACGT'), ('a2', 'TTTTGGGG')]
+        rows = {'a1': '--AC-GT--ACGT-', 'a2': 'TTTT--GG--GG--'}
+        for frag, side in (
+            ('ACG', 'left'),
+            ('CGT', 'right'),
+            ('GTAC', 'internal'),
+            ('TGG', 'internal'),
+            ('', 'left'),
+            ('ZZZZ', 'internal'),
+            ('ACG', 'right'),
+        ):
+            self.assertEqual(star.place_fragment(frag, side, alleles, rows), naive(frag, side, alleles, rows))
+
+    def test_realign_run_plegma_lpt_preserves_output_order(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        pk = os.path.join(d, 'packages.jsonl.gz')
+        mock_exe = os.path.join(d, 'mock_plegma')
+        with open(mock_exe, 'w') as f:
+            f.write(
+                '#!/usr/bin/env python3\n'
+                'import sys\n'
+                'if "--version" in sys.argv:\n'
+                '    print("plegma 0.0.0-mock")\n'
+                '    sys.exit(0)\n'
+                'with open(sys.argv[-1]) as fh:\n'
+                '    for l in fh:\n'
+                '        print(l.rstrip("\n"))\n'
+            )
+        os.chmod(mock_exe, 0o755)
+        pkgs = [
+            pkg('small', [('a1', 'ACGT' * 5, 1), ('a2', 'ACGA' * 5, 1)], ref='a1'),
+            pkg('big', [('a1', 'ACGT' * 80, 1), ('a2', 'ACGA' * 80, 1)], ref='a1'),
+            pkg('med', [('a1', 'ACGT' * 30, 1), ('a2', 'ACGA' * 30, 1)], ref='a1'),
+        ]
+        with gzip.open(pk, 'wt') as f:
+            for p in pkgs:
+                f.write(json.dumps(p) + '\n')
+        out = os.path.join(d, 'msas.jsonl.gz')
+        realign.run(pk, out, aligner='plegma', plegma=mock_exe, jobs=2, min_share=0.0)
+        got = [json.loads(l)['id'] for l in gzip.open(out, 'rt')]
+        self.assertEqual(got, ['small', 'big', 'med'])
 
     def test_realign_package_failure_and_homology(self):
         rng = random.Random(9)

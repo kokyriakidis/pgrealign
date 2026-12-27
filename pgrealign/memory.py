@@ -104,13 +104,18 @@ def any_pair_bytes(lengths, max_cells, page=PAGE):
     return worst
 
 
+PLEGMA_CELL_BYTES = 6           # calibrated vs chr20 peak RSS (TR_chr20_29797669: 1.07 GiB vs 2.56 GB est)
+
+
 def plegma_bytes(n, m, max_cells=None, threads=1):
     """Conservative memory estimate, in bytes, for one `plegma ref` pair of lengths `n` and `m`.
-    Oversized pairs (`n * m > max_cells`) self-pin into windows bounded by `max_cells`."""
+    Oversized pairs (`n * m > max_cells`) self-pin into windows bounded by `max_cells`.
+    Measured chr20 single-region RSS (1T): TR_chr20_29797669 1.07 GiB, TR_chr20_65507481 857 MiB,
+    TR_chr20_65952628 691 MiB."""
     cells = n * m
     if max_cells is not None and cells > max_cells:
         cells = max_cells
-    return 16 * cells
+    return PLEGMA_CELL_BYTES * cells
 
 
 def default_gb():

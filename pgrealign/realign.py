@@ -469,6 +469,11 @@ def run(packages_path, out_path, select='any', shard=(0, 1), jobs=1, max_memory=
         for rid in order:
             if rid in refused:
                 take({'id': rid, 'method': 'medoid_star', 'status': 'too_big', 'message': refused[rid], 'seconds': 0.0})
+        if aligner == 'plegma' and jobs > 1 and len(todo) > 1:
+            dispatch = sorted(range(len(todo)),
+                              key=lambda i: (-work(todo[i], centre, max_cells, max_excess, aligner), i))
+            todo = [todo[i] for i in dispatch]
+            need = [need[i] for i in dispatch]
         peak = memory.run_within(functools.partial(realign_package, **kw), todo, need, jobs, limit,
                                  lambda i, r: take(r))
     if failed:
